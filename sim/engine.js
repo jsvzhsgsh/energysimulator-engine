@@ -52,7 +52,7 @@ export const DEFAULTS = {
   night_price: 0.22, // daynight: import price during night hours (import_price = day price)
   night_from: 23, // daynight: first night hour
   night_to: 7, // daynight: first day hour
-  tou_schedule: null, // tou: preset key in TOU_PRESETS or array of { from, to, import, export?, days?: 'all'|'weekday'|'weekend' }
+  tou_schedule: null, // tou: preset key in TOU_PRESETS or array of { from, to, import, export?, days?: 'all'|'weekday'|'weekend', season?: 'all'|'winter'|'summer' }; half hours as 17.5
   spot_prices: null, // dynamic: 8760 hourly day-ahead prices (per kWh) for the chosen country
   battery_grid_export: false, // dynamic / tou: allow battery to discharge spare charge back to grid at peak prices
   energy_tax: 0, // per-kWh energy tax in import_price (e.g. 0.134 in NL) for double-tax trading calculations
@@ -237,13 +237,28 @@ export const TOU_PRESETS = {
       { from: 16, to: 21, import: 0.54, export: 0.18, days: "all" },
     ],
   },
+  // Mainland Portugal, daily cycle (ciclo diário): the same hours every day of the week.
+  // Hours in force until the meter is switched over (1 Jul to 31 Dec 2027), with winter / summer legal time:
+  // https://www.erse.pt/media/s0wh5zf0/periodoshorariosele.pdf
   pt_trihoraria: {
-    label: "Portugal Tri-horária",
+    label: "Portugal Tri-horária (daily cycle, until the 2027 switch)",
     country: "PT", currency: "€", import_price: 0.22, export_price: 0.06,
     windows: [
       { from: 22, to: 8, import: 0.13, export: 0.06, days: "all" },
-      { from: 9, to: 12, import: 0.31, export: 0.06, days: "weekday" },
-      { from: 18, to: 21, import: 0.31, export: 0.06, days: "weekday" },
+      { from: 9, to: 10.5, import: 0.31, export: 0.06, days: "all", season: "winter" },
+      { from: 18, to: 20.5, import: 0.31, export: 0.06, days: "all", season: "winter" },
+      { from: 10.5, to: 13, import: 0.31, export: 0.06, days: "all", season: "summer" },
+      { from: 19.5, to: 21, import: 0.31, export: 0.06, days: "all", season: "summer" },
+    ],
+  },
+  // Hours after the switch, all year round (ERSE Directive 3/2026, art. 2):
+  // https://www.erse.pt/media/3hanbooq/diretiva-n%C2%BA-3_2026-19-de-agosto-aprova-os-per%C3%ADodos-hor%C3%A1rios.pdf
+  pt_trihoraria_2027: {
+    label: "Portugal Tri-horária (daily cycle, new 2027 hours)",
+    country: "PT", currency: "€", import_price: 0.22, export_price: 0.06,
+    windows: [
+      { from: 22.5, to: 8.5, import: 0.13, export: 0.06, days: "all" },
+      { from: 17.5, to: 21.5, import: 0.31, export: 0.06, days: "all" },
     ],
   },
   it_f123: {
@@ -269,7 +284,8 @@ export const TOU_PRESETS = {
  * tariff (one price all year, the original model).
  * - daynight: import_price by day, night_price between night_from and night_to; export flat.
  * - tou: multi-window Time-of-Use schedule (preset key in TOU_PRESETS or array of window rules)
- *   supporting asymmetric import/export prices and weekday/weekend schedules.
+ *   supporting asymmetric import/export prices, weekday/weekend schedules, quarter-hour window
+ *   edges (17.5 = 17:30) and winter/summer windows (summer = Daylight Saving Time days).
  * - dynamic: real hourly day-ahead prices (spot_prices, 8760 values) shifted so that the year
  *   average equals the visitor's own import / export price. The hourly pattern is real; the
  *   level (taxes, supplier margin) stays the visitor's.
@@ -295,32 +311,40 @@ export function stepPrices(input) {
       const baseImp = preset ? preset.import_price : input.import_price;
       const baseExp = preset ? preset.export_price : input.export_price;
       const imp = new Float64Array(n), exp = new Float64Array(n);
-      // Precompute 24h weekday & weekend lookup tables for speed.
-      const wdImp = new Float64Array(24).fill(baseImp), wdExp = new Float64Array(24).fill(baseExp);
-      const weImp = new Float64Array(24).fill(baseImp), weExp = new Float64Array(24).fill(baseExp);
+      // Precompute one day of quarter-hours per day type: [weekday, weekend] x [winter, summer].
+      const table = (summer, weekend) => ({
+        summer, weekend,
+        imp: new Float64Array(STEPS_PER_DAY).fill(baseImp),
+        exp: new Float64Array(STEPS_PER_DAY).fill(baseExp),
+      });
+      const winterTables = [table(false, false), table(false, true)];
+      const summerTables = [table(true, false), table(true, true)];
       for (const w of windows) {
         if (!w || typeof w !== "object") continue;
         const from = Number(w.from), to = Number(w.to);
         const wImp = Number(w.import);
         const wExp = w.export != null ? Number(w.export) : null;
         if (!Number.isFinite(from) || !Number.isFinite(to) || !Number.isFinite(wImp)) continue;
-        const dMode = w.days || "all";
-        for (let h = 0; h < 24; h++) {
-          const hit = (from === 0 && to >= 24) || (from < to ? (h >= from && h < to) : from > to ? (h >= from || h < to) : false);
-          if (!hit) continue;
-          if (dMode === "all" || dMode === "weekday") { wdImp[h] = wImp; if (wExp !== null && Number.isFinite(wExp)) wdExp[h] = wExp; }
-          if (dMode === "all" || dMode === "weekend") { weImp[h] = wImp; if (wExp !== null && Number.isFinite(wExp)) weExp[h] = wExp; }
+        const dMode = w.days || "all", sMode = w.season || "all";
+        for (const t of [...winterTables, ...summerTables]) {
+          if (dMode !== "all" && dMode !== (t.weekend ? "weekend" : "weekday")) continue;
+          if (sMode !== "all" && sMode !== (t.summer ? "summer" : "winter")) continue;
+          for (let s = 0; s < STEPS_PER_DAY; s++) {
+            const h = s * STEP_H;
+            const hit = (from === 0 && to >= 24) || (from < to ? (h >= from && h < to) : from > to ? (h >= from || h < to) : false);
+            if (!hit) continue;
+            t.imp[s] = wImp;
+            if (wExp !== null && Number.isFinite(wExp)) t.exp[s] = wExp;
+          }
         }
       }
       for (let d = 0; d < DAYS; d++) {
         const isWe = (d + 3) % 7 >= 5;
-        const hImp = isWe ? weImp : wdImp;
-        const hExp = isWe ? weExp : wdExp;
+        const t = (isDstDay(d, input.hemisphere) ? summerTables : winterTables)[isWe ? 1 : 0];
         const base = d * STEPS_PER_DAY;
         for (let s = 0; s < STEPS_PER_DAY; s++) {
-          const h = s >> 2;
-          imp[base + s] = hImp[h];
-          exp[base + s] = hExp[h] - fee;
+          imp[base + s] = t.imp[s];
+          exp[base + s] = t.exp[s] - fee;
         }
       }
       return { imp, exp };

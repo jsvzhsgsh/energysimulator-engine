@@ -944,3 +944,46 @@ test("grid outages with generator_price_per_kwh > 0 unlock reserve, block grid e
     }
   }
 });
+
+test("TOU windows honour half-hour edges and winter/summer seasons", () => {
+  const at = (p, day, hour) => p.imp[day * STEPS_PER_DAY + hour * 4];
+  const half = stepPrices({ tariff: "tou", import_price: 0.2, export_price: 0.05, tou_schedule: [{ from: 17.5, to: 21.5, import: 0.3, export: 0.1 }, { from: 22.5, to: 8.5, import: 0.1 }] });
+  near(at(half, 0, 17.25), 0.2, 1e-9, "17:15 before the peak");
+  near(at(half, 0, 17.5), 0.3, 1e-9, "17:30 peak starts");
+  near(at(half, 0, 21.25), 0.3, 1e-9, "21:15 still peak");
+  near(at(half, 0, 21.5), 0.2, 1e-9, "21:30 peak over");
+  near(half.exp[17.5 * 4], 0.1, 1e-9, "export price follows the same edge");
+  near(at(half, 0, 8.25), 0.1, 1e-9, "midnight wrap runs to 08:30");
+  near(at(half, 0, 8.5), 0.2, 1e-9, "midnight wrap over at 08:30");
+
+  const seasonal = [{ from: 10, to: 12, import: 0.3, season: "summer" }];
+  const north = stepPrices({ tariff: "tou", import_price: 0.2, export_price: 0.05, tou_schedule: seasonal });
+  const south = stepPrices({ tariff: "tou", import_price: 0.2, export_price: 0.05, tou_schedule: seasonal, hemisphere: "south" });
+  near(at(north, 172, 11), 0.3, 1e-9, "north: June is summer");
+  near(at(north, 15, 11), 0.2, 1e-9, "north: January is winter");
+  near(at(south, 172, 11), 0.2, 1e-9, "south: June is winter");
+  near(at(south, 15, 11), 0.3, 1e-9, "south: January is summer");
+});
+
+test("Portugal tri-horária presets follow the ERSE daily cycle, before and after the 2027 switch", () => {
+  const peakHours = (p, day) => {
+    const hours = [];
+    for (let s = 0; s < STEPS_PER_DAY; s++) if (p.imp[day * STEPS_PER_DAY + s] === 0.31) hours.push(s / 4);
+    return hours;
+  };
+  const range = (from, to) => Array.from({ length: (to - from) * 4 }, (_, i) => from + i / 4);
+  const now = stepPrices({ tariff: "tou", tou_schedule: "pt_trihoraria" });
+  const next = stepPrices({ tariff: "tou", tou_schedule: "pt_trihoraria_2027" });
+  // Day 0 = Thursday, day 2 = Saturday; days 172 and 177 = a summer Tuesday and Sunday.
+  for (const day of [0, 2]) assert.deepEqual(peakHours(now, day), [...range(9, 10.5), ...range(18, 20.5)], `winter peak, day ${day}`);
+  for (const day of [172, 177]) assert.deepEqual(peakHours(now, day), [...range(10.5, 13), ...range(19.5, 21)], `summer peak, day ${day}`);
+  for (const day of [0, 2, 172, 177]) {
+    assert.deepEqual(peakHours(next, day), range(17.5, 21.5), `2027 peak, day ${day}`);
+    // ERSE moved the hours but kept the daily length of each period: 4 h peak, 10 h off-peak.
+    for (const p of [now, next]) {
+      const steps = Array.from(p.imp.subarray(day * STEPS_PER_DAY, (day + 1) * STEPS_PER_DAY));
+      assert.equal(steps.filter((x) => x === 0.31).length, 4 * 4, "4 h of peak");
+      assert.equal(steps.filter((x) => x === 0.13).length, 10 * 4, "10 h of off-peak");
+    }
+  }
+});

@@ -5,14 +5,18 @@ export const GRID_CHARGE_MARGIN: number;
 export type ProfileName = "home" | "home_wfh" | "business";
 export type NetMeteringMode = "none" | "annual";
 export type TariffMode = "flat" | "daynight" | "tou" | "dynamic";
-export type TouPresetName = "uk_octopus_flux" | "uk_octopus_go" | "es_20td" | "us_ca_nem3" | "pt_trihoraria" | "it_f123" | "fr_hchp";
+export type TouPresetName = "uk_octopus_flux" | "uk_octopus_go" | "es_20td" | "us_ca_nem3" | "pt_trihoraria" | "pt_trihoraria_2027" | "it_f123" | "fr_hchp";
 
 export interface TouWindow {
+  /** Start hour, in quarter-hour steps (17.5 = 17:30). */
   from: number;
+  /** End hour (exclusive); smaller than `from` wraps past midnight. */
   to: number;
   import: number;
   export?: number;
   days?: "all" | "weekday" | "weekend";
+  /** "summer" = Daylight Saving Time days, "winter" = the rest. Default "all". */
+  season?: "all" | "winter" | "summer";
 }
 
 export interface TouPreset {
